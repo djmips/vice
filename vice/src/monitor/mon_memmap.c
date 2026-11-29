@@ -131,6 +131,115 @@ int monitor_cpuhistory_allocate(int lines)
 }
 
 
+
+/* Coverage (TMNT remaster, branch "coverage"): every address executed, with the
+   opcode bytes seen there (up to COV_SIGS different ones, for overlays that load
+   different code at the same address), for the C64 CPU and drive 8's CPU.
+   On only when the environment variable VICE_COVER names an output file; it is
+   rewritten whenever something new has been seen, at most every 2^20 instructions,
+   and at exit. Lines: "c ADDR OPP1P2" (C64) or "8 ADDR OPP1P2" (drive 8), hex. */
+#define COV_SIGS 8
+static uint32_t (*cov_tab)[0x10000][COV_SIGS] = NULL;   /* [space 0/1][addr][sig] */
+static int cov_state = 0;                               /* 0 untested, 1 on, -1 off */
+static const char *cov_path = NULL;
+static int cov_dirty = 0;
+static unsigned long cov_count = 0;
+static unsigned long cov_overflow = 0;
+static int cov_pend_valid[2];
+static unsigned int cov_pend_addr[2], cov_pend_sig[2];
+static int cov_last_space = 0;
+
+static void cov_write(void)
+{
+    char tmp[1024];
+    FILE *f;
+    int sp, a, k;
+    if (!cov_tab || !cov_path) {
+        return;
+    }
+    snprintf(tmp, sizeof tmp, "%s.tmp", cov_path);
+    f = fopen(tmp, "w");
+    if (!f) {
+        return;
+    }
+    for (sp = 0; sp < 2; sp++) {
+        for (a = 0; a < 0x10000; a++) {
+            for (k = 0; k < COV_SIGS && cov_tab[sp][a][k]; k++) {
+                fprintf(f, "%c %04x %06x\n", sp ? '8' : 'c', (unsigned)a, (unsigned)(cov_tab[sp][a][k] & 0xffffff));
+            }
+        }
+    }
+    fprintf(f, "# overflow %lu\n", cov_overflow);
+    fclose(f);
+    remove(cov_path);
+    rename(tmp, cov_path);
+    cov_dirty = 0;
+}
+
+static void cov_exit(void)
+{
+    int sp;
+    for (sp = 0; sp < 2; sp++) {
+        cov_pend_valid[sp] = 0;
+    }
+    cov_write();
+}
+
+static void cov_add(int sp, unsigned int addr, unsigned int sig)
+{
+    uint32_t *e = cov_tab[sp][addr & 0xffff];
+    int k;
+    sig |= 0x1000000;
+    for (k = 0; k < COV_SIGS; k++) {
+        if (e[k] == sig) {
+            return;
+        }
+        if (e[k] == 0) {
+            e[k] = sig;
+            cov_dirty = 1;
+            return;
+        }
+    }
+    cov_overflow++;
+}
+
+static void cov_store(MEMSPACE origin, unsigned int addr, unsigned int op, unsigned int p1, unsigned int p2)
+{
+    int sp;
+    if (cov_state == 0) {
+        cov_path = getenv("VICE_COVER");
+        cov_state = -1;
+        if (cov_path && *cov_path) {
+            cov_tab = calloc(2, sizeof *cov_tab);
+            if (cov_tab) {
+                cov_state = 1;
+                atexit(cov_exit);
+            }
+        }
+    }
+    if (cov_state < 0) {
+        return;
+    }
+    if (origin == e_comp_space) {
+        sp = 0;
+    } else if (origin == e_disk8_space) {
+        sp = 1;
+    } else {
+        return;
+    }
+    /* record the previous instruction now: a JSR's p2 is fixed up after the store */
+    if (cov_pend_valid[sp]) {
+        cov_add(sp, cov_pend_addr[sp], cov_pend_sig[sp]);
+    }
+    cov_pend_valid[sp] = 1;
+    cov_pend_addr[sp] = addr;
+    cov_pend_sig[sp] = (op & 0xff) << 16 | (p1 & 0xff) << 8 | (p2 & 0xff);
+    cov_last_space = sp;
+    if ((++cov_count & 0xfffff) == 0 && cov_dirty) {
+        cov_write();
+    }
+}
+
 void monitor_cpuhistory_store(CLOCK cycle, unsigned int addr, unsigned int op,
                               unsigned int p1, unsigned int p2,
                               uint8_t reg_a,
@@ -143,6 +252,8 @@ void monitor_cpuhistory_store(CLOCK cycle, unsigned int addr, unsigned int op,
     if (machine_is_jammed()) {
         return;
     }
+
+    cov_store(origin, addr, op, p1, p2);
 
     ++cpuhistory_i;
     if (cpuhistory_i == cpuhistory_buffer_lines) {
@@ -164,6 +275,9 @@ void monitor_cpuhistory_store(CLOCK cycle, unsigned int addr, unsigned int op,
 void monitor_cpuhistory_fix_p2(unsigned int p2)
 {
     cpuhistory[cpuhistory_i].p2 = p2;
+    if (cov_state > 0 && cov_pend_valid[cov_last_space]) {
+        cov_pend_sig[cov_last_space] = (cov_pend_sig[cov_last_space] & 0xffff00) | (p2 & 0xff);
+    }
 }
 
 cpuhistory_t *mon_cpuhistory_seek(int count, MEMSPACE filter1, MEMSPACE filter2,
