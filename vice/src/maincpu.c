@@ -43,6 +43,7 @@
 #include "mainlock.h"
 #include "mem.h"
 #include "monitor.h"
+#include "coverage.h"
 #ifdef C64DTV
 #include "mos6510dtv.h"
 #else

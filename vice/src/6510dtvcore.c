@@ -1342,9 +1342,9 @@ FIXME: perhaps we really have to add some randomness to (some) bits
 
 /* HACK: fix JSR MSB in monitor CPU history */
 #ifdef FEATURE_CPUMEMHISTORY
-#define JSR_FIXUP_MSB(x)    monitor_cpuhistory_fix_p2(x)
+#define JSR_FIXUP_MSB(x)    do { monitor_cpuhistory_fix_p2(x); coverage_fix_p2(ORIGIN_MEMSPACE, (uint8_t)(x)); } while (0)
 #else
-#define JSR_FIXUP_MSB(x)
+#define JSR_FIXUP_MSB(x)    coverage_fix_p2(ORIGIN_MEMSPACE, (uint8_t)(x))
 #endif
 
 #define JSR()                                     \
@@ -1959,6 +1959,9 @@ static const uint8_t fetch_tab[] = {
                 SET_OPCODE(lastop);
             }
         }
+
+        /* coverage fork: every executed address (VICE_COVER=<file>) */
+        coverage_store(ORIGIN_MEMSPACE, (uint16_t)reg_pc, (uint8_t)p0, (uint8_t)p1, (uint8_t)(p2 >> 8));
 
 #ifdef FEATURE_CPUMEMHISTORY
         /* If reg_pc >= bank_limit  then JSR (0x20) hasn't load p2 yet.

@@ -51,6 +51,7 @@
 #include "mainlock.h"
 #include "mem.h"
 #include "monitor.h"
+#include "coverage.h"
 #include "mos6510.h"
 #include "rotation.h"
 #include "snapshot.h"

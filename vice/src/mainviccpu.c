@@ -41,6 +41,7 @@
 #include "maincpu.h"
 #include "mem.h"
 #include "monitor.h"
+#include "coverage.h"
 #include "mos6510.h"
 #include "snapshot.h"
 #include "resources.h"

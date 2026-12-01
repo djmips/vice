@@ -332,6 +332,7 @@ base_sources = \
 	opencbmlib.c \
 	palette.c \
 	profiler.c \
+	coverage.c \
 	ram.c \
 	rawfile.c \
 	rawnet.c \
