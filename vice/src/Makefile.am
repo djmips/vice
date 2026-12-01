@@ -333,6 +333,7 @@ base_sources = \
 	palette.c \
 	profiler.c \
 	coverage.c \
+	padhold.c \
 	ram.c \
 	rawfile.c \
 	rawnet.c \

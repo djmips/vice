@@ -64,6 +64,7 @@
 #include "monitor_binary.h"
 #endif
 #include "network.h"
+#include "padhold.h"
 #include "resources.h"
 #include "sound.h"
 #include "types.h"
@@ -692,6 +693,7 @@ void vsync_do_vsync(struct video_canvas_s *c)
     tick_t network_hook_time = 0;
 
     monitor_vsync_hook();
+    padhold_vsync();
 
     /*
      * process everything wich should be done before the synchronisation

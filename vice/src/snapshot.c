@@ -856,6 +856,8 @@ snapshot_t *snapshot_create(const char *filename, uint8_t major_version, uint8_t
         snapshot_error = SNAPSHOT_CANNOT_CREATE_SNAPSHOT_ERROR;
         return NULL;
     }
+    /* one large buffer: the module writers go a few bytes at a time */
+    setvbuf(f, NULL, _IOFBF, 1 << 20);
 
     /* Magic string.  */
     if (snapshot_write_padded_string(f, snapshot_magic_string, (uint8_t)0, SNAPSHOT_MAGIC_LEN) < 0) {
@@ -965,6 +967,7 @@ snapshot_t *snapshot_open(const char *filename, uint8_t *major_version_return, u
         snapshot_error = SNAPSHOT_CANNOT_OPEN_FOR_READ_ERROR;
         return NULL;
     }
+    setvbuf(f, NULL, _IOFBF, 1 << 20);
 
     /* Magic string.  */
     if (snapshot_read_byte_array(f, (uint8_t *)magic, SNAPSHOT_MAGIC_LEN) < 0
