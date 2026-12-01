@@ -8,8 +8,9 @@
  * uses, reports LT and RT as one shared axis, so it cannot see both held.
  *
  * Rewind: every PH_SNAP_FRAMES frames a snapshot (no ROMs, no disk images) is
- * taken through a CPU trap and kept in a ring in memory, as a whole snapshot or
- * as the compressed difference from the last whole one (see "snapshots"). While rewinding, one
+ * taken through a CPU trap straight into memory (no file) and kept in a ring,
+ * as a whole snapshot or as the compressed difference from the last whole one
+ * (see "snapshots"). While rewinding, one
  * older snapshot is restored every PH_STEP_FRAMES frames, and no new ones are
  * taken. The attached disk images are left alone: the snapshots hold no disk
  * contents, so a restore never writes to a .d64.
@@ -37,6 +38,7 @@
 #include "log.h"
 #include "machine.h"
 #include "maincpu.h"
+#include "snapshot.h"
 #include "padhold.h"
 #include "vsync.h"
 
@@ -50,7 +52,7 @@
 
 static int ph_state;            /* 0 not started, 1 on */
 static log_t ph_log = LOG_DEFAULT;
-static char *ph_file;           /* scratch file the snapshot code writes and reads */
+#define PH_NAME "(rewind memory)"   /* not a file: the snapshot goes to memory */
 
 typedef struct {
     uint8_t *data;              /* zlib-compressed */
@@ -165,22 +167,12 @@ static int pad_present(void)
 {
     return xgetstate != NULL && pad_index >= 0;
 }
-
-static unsigned long ph_pid(void)
-{
-    return (unsigned long)GetCurrentProcessId();
-}
 #else
 static void pad_init(void)
 {
 }
 
 static int pad_present(void)
-{
-    return 0;
-}
-
-static unsigned long ph_pid(void)
 {
     return 0;
 }
@@ -215,30 +207,6 @@ static void ring_drop(int slot)
     memset(e, 0, sizeof *e);
 }
 
-/* the scratch file's bytes, read into a fresh buffer */
-static uint8_t *read_file(size_t *len_return)
-{
-    FILE *f = fopen(ph_file, "rb");
-    long len;
-    uint8_t *buf;
-
-    if (f == NULL) {
-        return NULL;
-    }
-    fseek(f, 0, SEEK_END);
-    len = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    buf = (len > 0) ? lib_malloc((size_t)len) : NULL;
-    if (buf == NULL || fread(buf, 1, (size_t)len, f) != (size_t)len) {
-        lib_free(buf);
-        fclose(f);
-        return NULL;
-    }
-    fclose(f);
-    *len_return = (size_t)len;
-    return buf;
-}
-
 /* XOR src into dst over the length they share */
 static void xor_into(uint8_t *dst, size_t dst_len, const uint8_t *src, size_t src_len)
 {
@@ -260,12 +228,14 @@ static void save_trap(uint16_t addr, void *data)
     ph_entry_t *e;
 
     save_pending = 0;
-    if (machine_write_snapshot(ph_file, 0, 0, 0) < 0) {
+    snapshot_mem_write_begin();
+    if (machine_write_snapshot(PH_NAME, 0, 0, 0) < 0) {
         log_message(ph_log, "rewind: snapshot write failed");
+        lib_free(snapshot_mem_write_take(&raw_len));
         return;
     }
     t_write = tick_now_delta(t0);
-    raw = read_file(&raw_len);
+    raw = snapshot_mem_write_take(&raw_len);
     if (raw == NULL) {
         return;
     }
@@ -352,7 +322,7 @@ static void load_trap(uint16_t addr, void *data)
     int slot, k, i;
     ph_entry_t *e;
     uint8_t *raw;
-    FILE *f;
+    int rc;
 
     restore_pending = 0;
     if (ring_count == 0) {
@@ -393,19 +363,11 @@ static void load_trap(uint16_t addr, void *data)
         log_message(ph_log, "rewind: serial %lu rebuilt crc %08lx", e->serial,
                     (unsigned long)crc32(0L, raw, (uInt)e->raw_len));
     }
-    f = fopen(ph_file, "wb");
-    if (f == NULL) {
-        lib_free(raw);
-        return;
-    }
-    if (fwrite(raw, 1, e->raw_len, f) != e->raw_len) {
-        fclose(f);
-        lib_free(raw);
-        return;
-    }
-    fclose(f);
+    snapshot_mem_read_begin(raw, e->raw_len);
+    rc = machine_read_snapshot(PH_NAME, 0);
+    snapshot_mem_read_begin(NULL, 0);   /* in case nothing took it */
     lib_free(raw);
-    if (machine_read_snapshot(ph_file, 0) < 0) {
+    if (rc < 0) {
         log_message(ph_log, "rewind: snapshot read failed");
         return;
     }
@@ -433,15 +395,9 @@ static void load_trap(uint16_t addr, void *data)
 static int ph_start(void)
 {
     const char *t = getenv("VICE_PADTEST");
-    const char *tmp = getenv("TEMP");
 
     ph_state = 1;
     ph_log = log_open("PadHold");
-    if (tmp == NULL) {
-        tmp = getenv("TMP");
-    }
-    ph_file = lib_msprintf("%s/vice-rewind-%lu.vsf", tmp != NULL ? tmp : ".",
-                           ph_pid());
     if (t != NULL && t[0] != 0) {
         test_on = 1;
         if (sscanf(t, "w%lu-%lu,r%lu-%lu", &test_w0, &test_w1, &test_r0, &test_r1) != 4) {

@@ -67,9 +67,162 @@ static const char snapshot_version_magic_string[] = "VICE Version\032";
 #define SNAPSHOT_MAGIC_LEN              19
 #define SNAPSHOT_VERSION_MAGIC_LEN      13
 
+/* Where a snapshot goes or comes from: a file, or (f == NULL) a buffer in
+   memory, see snapshot_mem_write_begin() and snapshot_mem_read_begin(). */
+typedef struct snapfile_s {
+    FILE *f;
+    uint8_t *mem;
+    long len;                   /* bytes in mem */
+    long cap;                   /* bytes allocated (write) */
+    long pos;
+    int own_mem;                /* mem was allocated here */
+} snapfile_t;
+
+static int mem_write_pending;           /* the next snapshot_create writes to memory */
+static uint8_t *mem_written;            /* what it wrote, for snapshot_mem_write_take() */
+static size_t mem_written_len;
+static const uint8_t *mem_read_data;    /* the next snapshot_open reads this */
+static size_t mem_read_len;
+
+static snapfile_t *sf_new(FILE *f)
+{
+    snapfile_t *sf = lib_calloc(1, sizeof *sf);
+
+    sf->f = f;
+    return sf;
+}
+
+static long sf_tell(snapfile_t *sf)
+{
+    return sf->f ? ftell(sf->f) : sf->pos;
+}
+
+static int sf_seek(snapfile_t *sf, long off, int whence)
+{
+    long base;
+
+    if (sf->f) {
+        return fseek(sf->f, off, whence);
+    }
+    base = (whence == SEEK_SET) ? 0 : (whence == SEEK_CUR) ? sf->pos : sf->len;
+    if (base + off < 0) {
+        return -1;
+    }
+    sf->pos = base + off;
+    return 0;
+}
+
+/* number of whole items written, as fwrite() */
+static size_t sf_write(const void *p, size_t size, size_t n, snapfile_t *sf)
+{
+    long bytes = (long)(size * n);
+
+    if (sf->f) {
+        return fwrite(p, size, n, sf->f);
+    }
+    if (sf->pos + bytes > sf->cap) {
+        long cap = sf->cap ? sf->cap : (1 << 18);
+        while (cap < sf->pos + bytes) {
+            cap *= 2;
+        }
+        sf->mem = lib_realloc(sf->mem, (size_t)cap);
+        sf->cap = cap;
+    }
+    if (sf->pos > sf->len) {
+        memset(sf->mem + sf->len, 0, (size_t)(sf->pos - sf->len));
+    }
+    memcpy(sf->mem + sf->pos, p, (size_t)bytes);
+    sf->pos += bytes;
+    if (sf->pos > sf->len) {
+        sf->len = sf->pos;
+    }
+    return n;
+}
+
+static int sf_putc(int c, snapfile_t *sf)
+{
+    uint8_t b = (uint8_t)c;
+
+    if (sf->f) {
+        return fputc(c, sf->f);
+    }
+    return sf_write(&b, 1, 1, sf) == 1 ? (int)b : EOF;
+}
+
+/* number of whole items read, as fread() */
+static size_t sf_read(void *p, size_t size, size_t n, snapfile_t *sf)
+{
+    size_t got;
+
+    if (sf->f) {
+        return fread(p, size, n, sf->f);
+    }
+    if (size == 0 || sf->pos >= sf->len) {
+        return 0;
+    }
+    got = (size_t)(sf->len - sf->pos) / size;
+    if (got > n) {
+        got = n;
+    }
+    memcpy(p, sf->mem + sf->pos, got * size);
+    sf->pos += (long)(got * size);
+    return got;
+}
+
+static int sf_getc(snapfile_t *sf)
+{
+    if (sf->f) {
+        return fgetc(sf->f);
+    }
+    if (sf->pos >= sf->len) {
+        return EOF;
+    }
+    return sf->mem[sf->pos++];
+}
+
+/* Close the stream; a memory one being written is handed to
+   snapshot_mem_write_take(). Returns EOF on a file close error. */
+static int sf_close(snapfile_t *sf, int write_mode)
+{
+    int rc = 0;
+
+    if (sf->f) {
+        rc = write_mode ? fclose(sf->f) : zfile_fclose(sf->f);
+    } else if (write_mode) {
+        lib_free(mem_written);
+        mem_written = sf->mem;
+        mem_written_len = (size_t)sf->len;
+    } else if (sf->own_mem) {
+        lib_free(sf->mem);
+    }
+    lib_free(sf);
+    return rc;
+}
+
+void snapshot_mem_write_begin(void)
+{
+    mem_write_pending = 1;
+}
+
+uint8_t *snapshot_mem_write_take(size_t *len_return)
+{
+    uint8_t *p = mem_written;
+
+    *len_return = mem_written_len;
+    mem_written = NULL;
+    mem_written_len = 0;
+    return p;
+}
+
+void snapshot_mem_read_begin(const uint8_t *data, size_t len)
+{
+    mem_read_data = data;
+    mem_read_len = len;
+}
+
 struct snapshot_module_s {
     /* File descriptor.  */
-    FILE *file;
+    snapfile_t *file;
 
     /* Flag: are we writing it?  */
     int write_mode;
@@ -86,7 +239,7 @@ struct snapshot_module_s {
 
 struct snapshot_s {
     /* File descriptor.  */
-    FILE *file;
+    snapfile_t *file;
 
     /* Offset of the first module.  */
     long first_module_offset;
@@ -97,10 +250,10 @@ struct snapshot_s {
 
 /* ------------------------------------------------------------------------- */
 
-static int snapshot_write_byte(FILE *f, uint8_t data)
+static int snapshot_write_byte(snapfile_t *f, uint8_t data)
 {
-    current_fpos = ftell(f);
-    if (fputc(data, f) == EOF) {
+    current_fpos = sf_tell(f);
+    if (sf_putc(data, f) == EOF) {
         snapshot_error = SNAPSHOT_WRITE_EOF_ERROR;
         return -1;
     }
@@ -108,9 +261,9 @@ static int snapshot_write_byte(FILE *f, uint8_t data)
     return 0;
 }
 
-static int snapshot_write_word(FILE *f, uint16_t data)
+static int snapshot_write_word(snapfile_t *f, uint16_t data)
 {
-    current_fpos = ftell(f);
+    current_fpos = sf_tell(f);
     if (snapshot_write_byte(f, (uint8_t)(data & 0xff)) < 0
         || snapshot_write_byte(f, (uint8_t)(data >> 8)) < 0) {
         return -1;
@@ -119,9 +272,9 @@ static int snapshot_write_word(FILE *f, uint16_t data)
     return 0;
 }
 
-static int snapshot_write_dword(FILE *f, uint32_t data)
+static int snapshot_write_dword(snapfile_t *f, uint32_t data)
 {
-    current_fpos = ftell(f);
+    current_fpos = sf_tell(f);
     if (snapshot_write_word(f, (uint16_t)(data & 0xffff)) < 0
         || snapshot_write_word(f, (uint16_t)(data >> 16)) < 0) {
         return -1;
@@ -130,9 +283,9 @@ static int snapshot_write_dword(FILE *f, uint32_t data)
     return 0;
 }
 
-static int snapshot_write_qword(FILE *f, uint64_t data)
+static int snapshot_write_qword(snapfile_t *f, uint64_t data)
 {
-    current_fpos = ftell(f);
+    current_fpos = sf_tell(f);
     if (snapshot_write_dword(f, (uint32_t)(data & 0xffffffff)) < 0
         || snapshot_write_dword(f, (uint32_t)(data >> 32)) < 0) {
         return -1;
@@ -141,12 +294,12 @@ static int snapshot_write_qword(FILE *f, uint64_t data)
     return 0;
 }
 
-static int snapshot_write_double(FILE *f, double data)
+static int snapshot_write_double(snapfile_t *f, double data)
 {
     uint8_t *byte_data = (uint8_t *)&data;
     int i;
 
-    current_fpos = ftell(f);
+    current_fpos = sf_tell(f);
     for (i = 0; i < sizeof(double); i++) {
         if (snapshot_write_byte(f, byte_data[i]) < 0) {
             return -1;
@@ -155,13 +308,13 @@ static int snapshot_write_double(FILE *f, double data)
     return 0;
 }
 
-static int snapshot_write_padded_string(FILE *f, const char *s, uint8_t pad_char,
+static int snapshot_write_padded_string(snapfile_t *f, const char *s, uint8_t pad_char,
                                         int len)
 {
     int i, found_zero;
     uint8_t c;
 
-    current_fpos = ftell(f);
+    current_fpos = sf_tell(f);
     for (i = found_zero = 0; i < len; i++) {
         if (!found_zero && s[i] == 0) {
             found_zero = 1;
@@ -175,10 +328,10 @@ static int snapshot_write_padded_string(FILE *f, const char *s, uint8_t pad_char
     return 0;
 }
 
-static int snapshot_write_byte_array(FILE *f, const uint8_t *data, unsigned int num)
+static int snapshot_write_byte_array(snapfile_t *f, const uint8_t *data, unsigned int num)
 {
-    current_fpos = ftell(f);
-    if (num > 0 && fwrite(data, (size_t)num, 1, f) < 1) {
+    current_fpos = sf_tell(f);
+    if (num > 0 && sf_write(data, (size_t)num, 1, f) < 1) {
         snapshot_error = SNAPSHOT_WRITE_BYTE_ARRAY_ERROR;
         return -1;
     }
@@ -186,11 +339,11 @@ static int snapshot_write_byte_array(FILE *f, const uint8_t *data, unsigned int 
     return 0;
 }
 
-static int snapshot_write_word_array(FILE *f, const uint16_t *data, unsigned int num)
+static int snapshot_write_word_array(snapfile_t *f, const uint16_t *data, unsigned int num)
 {
     unsigned int i;
 
-    current_fpos = ftell(f);
+    current_fpos = sf_tell(f);
     for (i = 0; i < num; i++) {
         if (snapshot_write_word(f, data[i]) < 0) {
             return -1;
@@ -200,11 +353,11 @@ static int snapshot_write_word_array(FILE *f, const uint16_t *data, unsigned int
     return 0;
 }
 
-static int snapshot_write_dword_array(FILE *f, const uint32_t *data, unsigned int num)
+static int snapshot_write_dword_array(snapfile_t *f, const uint32_t *data, unsigned int num)
 {
     unsigned int i;
 
-    current_fpos = ftell(f);
+    current_fpos = sf_tell(f);
     for (i = 0; i < num; i++) {
         if (snapshot_write_dword(f, data[i]) < 0) {
             return -1;
@@ -215,13 +368,13 @@ static int snapshot_write_dword_array(FILE *f, const uint32_t *data, unsigned in
 }
 
 
-static int snapshot_write_string(FILE *f, const char *s)
+static int snapshot_write_string(snapfile_t *f, const char *s)
 {
     size_t len, i;
 
     len = s ? (strlen(s) + 1) : 0;      /* length includes nullbyte */
 
-    current_fpos = ftell(f);
+    current_fpos = sf_tell(f);
     if (snapshot_write_word(f, (uint16_t)len) < 0) {
         return -1;
     }
@@ -235,12 +388,12 @@ static int snapshot_write_string(FILE *f, const char *s)
     return (int)(len + sizeof(uint16_t));
 }
 
-static int snapshot_read_byte(FILE *f, uint8_t *b_return)
+static int snapshot_read_byte(snapfile_t *f, uint8_t *b_return)
 {
     int c;
 
-    current_fpos = ftell(f);
-    c = fgetc(f);
+    current_fpos = sf_tell(f);
+    c = sf_getc(f);
     if (c == EOF) {
         snapshot_error = SNAPSHOT_READ_EOF_ERROR;
         return -1;
@@ -249,11 +402,11 @@ static int snapshot_read_byte(FILE *f, uint8_t *b_return)
     return 0;
 }
 
-static int snapshot_read_word(FILE *f, uint16_t *w_return)
+static int snapshot_read_word(snapfile_t *f, uint16_t *w_return)
 {
     uint8_t lo, hi;
 
-    current_fpos = ftell(f);
+    current_fpos = sf_tell(f);
     if (snapshot_read_byte(f, &lo) < 0 || snapshot_read_byte(f, &hi) < 0) {
         return -1;
     }
@@ -262,11 +415,11 @@ static int snapshot_read_word(FILE *f, uint16_t *w_return)
     return 0;
 }
 
-static int snapshot_read_dword(FILE *f, uint32_t *dw_return)
+static int snapshot_read_dword(snapfile_t *f, uint32_t *dw_return)
 {
     uint16_t lo, hi;
 
-    current_fpos = ftell(f);
+    current_fpos = sf_tell(f);
     if (snapshot_read_word(f, &lo) < 0 || snapshot_read_word(f, &hi) < 0) {
         return -1;
     }
@@ -275,11 +428,11 @@ static int snapshot_read_dword(FILE *f, uint32_t *dw_return)
     return 0;
 }
 
-static int snapshot_read_qword(FILE *f, uint64_t *qw_return)
+static int snapshot_read_qword(snapfile_t *f, uint64_t *qw_return)
 {
     uint32_t lo, hi;
 
-    current_fpos = ftell(f);
+    current_fpos = sf_tell(f);
     if (snapshot_read_dword(f, &lo) < 0 || snapshot_read_dword(f, &hi) < 0) {
         return -1;
     }
@@ -288,16 +441,16 @@ static int snapshot_read_qword(FILE *f, uint64_t *qw_return)
     return 0;
 }
 
-static int snapshot_read_double(FILE *f, double *d_return)
+static int snapshot_read_double(snapfile_t *f, double *d_return)
 {
     int i;
     int c;
     double val;
     uint8_t *byte_val = (uint8_t *)&val;
 
-    current_fpos = ftell(f);
+    current_fpos = sf_tell(f);
     for (i = 0; i < sizeof(double); i++) {
-        c = fgetc(f);
+        c = sf_getc(f);
         if (c == EOF) {
             snapshot_error = SNAPSHOT_READ_EOF_ERROR;
             return -1;
@@ -308,10 +461,10 @@ static int snapshot_read_double(FILE *f, double *d_return)
     return 0;
 }
 
-static int snapshot_read_byte_array(FILE *f, uint8_t *b_return, unsigned int num)
+static int snapshot_read_byte_array(snapfile_t *f, uint8_t *b_return, unsigned int num)
 {
-    current_fpos = ftell(f);
-    if (num > 0 && fread(b_return, (size_t)num, 1, f) < 1) {
+    current_fpos = sf_tell(f);
+    if (num > 0 && sf_read(b_return, (size_t)num, 1, f) < 1) {
         snapshot_error = SNAPSHOT_READ_BYTE_ARRAY_ERROR;
         return -1;
     }
@@ -319,11 +472,11 @@ static int snapshot_read_byte_array(FILE *f, uint8_t *b_return, unsigned int num
     return 0;
 }
 
-static int snapshot_read_word_array(FILE *f, uint16_t *w_return, unsigned int num)
+static int snapshot_read_word_array(snapfile_t *f, uint16_t *w_return, unsigned int num)
 {
     unsigned int i;
 
-    current_fpos = ftell(f);
+    current_fpos = sf_tell(f);
     for (i = 0; i < num; i++) {
         if (snapshot_read_word(f, w_return + i) < 0) {
             return -1;
@@ -333,11 +486,11 @@ static int snapshot_read_word_array(FILE *f, uint16_t *w_return, unsigned int nu
     return 0;
 }
 
-static int snapshot_read_dword_array(FILE *f, uint32_t *dw_return, unsigned int num)
+static int snapshot_read_dword_array(snapfile_t *f, uint32_t *dw_return, unsigned int num)
 {
     unsigned int i;
 
-    current_fpos = ftell(f);
+    current_fpos = sf_tell(f);
     for (i = 0; i < num; i++) {
         if (snapshot_read_dword(f, dw_return + i) < 0) {
             return -1;
@@ -347,7 +500,7 @@ static int snapshot_read_dword_array(FILE *f, uint32_t *dw_return, unsigned int 
     return 0;
 }
 
-static int snapshot_read_string(FILE *f, char **s)
+static int snapshot_read_string(snapfile_t *f, char **s)
 {
     int i, len;
     uint16_t w;
@@ -357,7 +510,7 @@ static int snapshot_read_string(FILE *f, char **s)
     lib_free(*s);
     *s = NULL;      /* don't leave a bogus pointer */
 
-    current_fpos = ftell(f);
+    current_fpos = sf_tell(f);
     if (snapshot_read_word(f, &w) < 0) {
         return -1;
     }
@@ -488,8 +641,8 @@ int snapshot_module_write_string(snapshot_module_t *m, const char *s)
 
 int snapshot_module_read_byte(snapshot_module_t *m, uint8_t *b_return)
 {
-    current_fpos = ftell(m->file);
-    if (ftell(m->file) + sizeof(uint8_t) > m->offset + m->size) {
+    current_fpos = sf_tell(m->file);
+    if (sf_tell(m->file) + sizeof(uint8_t) > m->offset + m->size) {
         snapshot_error = SNAPSHOT_READ_OUT_OF_BOUNDS_ERROR;
         return -1;
     }
@@ -499,8 +652,8 @@ int snapshot_module_read_byte(snapshot_module_t *m, uint8_t *b_return)
 
 int snapshot_module_read_word(snapshot_module_t *m, uint16_t *w_return)
 {
-    current_fpos = ftell(m->file);
-    if (ftell(m->file) + sizeof(uint16_t) > m->offset + m->size) {
+    current_fpos = sf_tell(m->file);
+    if (sf_tell(m->file) + sizeof(uint16_t) > m->offset + m->size) {
         snapshot_error = SNAPSHOT_READ_OUT_OF_BOUNDS_ERROR;
         return -1;
     }
@@ -510,8 +663,8 @@ int snapshot_module_read_word(snapshot_module_t *m, uint16_t *w_return)
 
 int snapshot_module_read_dword(snapshot_module_t *m, uint32_t *dw_return)
 {
-    current_fpos = ftell(m->file);
-    if (ftell(m->file) + sizeof(uint32_t) > m->offset + m->size) {
+    current_fpos = sf_tell(m->file);
+    if (sf_tell(m->file) + sizeof(uint32_t) > m->offset + m->size) {
         snapshot_error = SNAPSHOT_READ_OUT_OF_BOUNDS_ERROR;
         return -1;
     }
@@ -521,8 +674,8 @@ int snapshot_module_read_dword(snapshot_module_t *m, uint32_t *dw_return)
 
 int snapshot_module_read_qword(snapshot_module_t *m, uint64_t *qw_return)
 {
-    current_fpos = ftell(m->file);
-    if (ftell(m->file) + sizeof(uint64_t) > m->offset + m->size) {
+    current_fpos = sf_tell(m->file);
+    if (sf_tell(m->file) + sizeof(uint64_t) > m->offset + m->size) {
         snapshot_error = SNAPSHOT_READ_OUT_OF_BOUNDS_ERROR;
         return -1;
     }
@@ -532,8 +685,8 @@ int snapshot_module_read_qword(snapshot_module_t *m, uint64_t *qw_return)
 
 int snapshot_module_read_double(snapshot_module_t *m, double *db_return)
 {
-    current_fpos = ftell(m->file);
-    if (ftell(m->file) + sizeof(double) > m->offset + m->size) {
+    current_fpos = sf_tell(m->file);
+    if (sf_tell(m->file) + sizeof(double) > m->offset + m->size) {
         snapshot_error = SNAPSHOT_READ_OUT_OF_BOUNDS_ERROR;
         return -1;
     }
@@ -543,8 +696,8 @@ int snapshot_module_read_double(snapshot_module_t *m, double *db_return)
 
 int snapshot_module_read_byte_array(snapshot_module_t *m, uint8_t *b_return, unsigned int num)
 {
-    current_fpos = ftell(m->file);
-    if ((long)(ftell(m->file) + num) > (long)(m->offset + m->size)) {
+    current_fpos = sf_tell(m->file);
+    if ((long)(sf_tell(m->file) + num) > (long)(m->offset + m->size)) {
         snapshot_error = SNAPSHOT_READ_OUT_OF_BOUNDS_ERROR;
         return -1;
     }
@@ -554,7 +707,7 @@ int snapshot_module_read_byte_array(snapshot_module_t *m, uint8_t *b_return, uns
 
 int snapshot_module_read_word_array(snapshot_module_t *m, uint16_t *w_return, unsigned int num)
 {
-    if ((long)(ftell(m->file) + num * sizeof(uint16_t)) > (long)(m->offset + m->size)) {
+    if ((long)(sf_tell(m->file) + num * sizeof(uint16_t)) > (long)(m->offset + m->size)) {
         snapshot_error = SNAPSHOT_READ_OUT_OF_BOUNDS_ERROR;
         return -1;
     }
@@ -564,8 +717,8 @@ int snapshot_module_read_word_array(snapshot_module_t *m, uint16_t *w_return, un
 
 int snapshot_module_read_dword_array(snapshot_module_t *m, uint32_t *dw_return, unsigned int num)
 {
-    current_fpos = ftell(m->file);
-    if ((long)(ftell(m->file) + num * sizeof(uint32_t)) > (long)(m->offset + m->size)) {
+    current_fpos = sf_tell(m->file);
+    if ((long)(sf_tell(m->file) + num * sizeof(uint32_t)) > (long)(m->offset + m->size)) {
         snapshot_error = SNAPSHOT_READ_OUT_OF_BOUNDS_ERROR;
         return -1;
     }
@@ -575,8 +728,8 @@ int snapshot_module_read_dword_array(snapshot_module_t *m, uint32_t *dw_return, 
 
 int snapshot_module_read_string(snapshot_module_t *m, char **charp_return)
 {
-    current_fpos = ftell(m->file);
-    if (ftell(m->file) + sizeof(uint16_t) > m->offset + m->size) {
+    current_fpos = sf_tell(m->file);
+    if (sf_tell(m->file) + sizeof(uint16_t) > m->offset + m->size) {
         snapshot_error = SNAPSHOT_READ_OUT_OF_BOUNDS_ERROR;
         return -1;
     }
@@ -688,7 +841,7 @@ snapshot_module_t *snapshot_module_create(snapshot_t *s, const char *name, uint8
 
     m = lib_malloc(sizeof(snapshot_module_t));
     m->file = s->file;
-    m->offset = ftell(s->file);
+    m->offset = sf_tell(s->file);
     if (m->offset == -1) {
         snapshot_error = SNAPSHOT_ILLEGAL_OFFSET_ERROR;
         lib_free(m);
@@ -703,8 +856,8 @@ snapshot_module_t *snapshot_module_create(snapshot_t *s, const char *name, uint8
         return NULL;
     }
 
-    m->size = (uint32_t)(ftell(s->file) - m->offset);
-    m->size_offset = ftell(s->file) - sizeof(uint32_t);
+    m->size = (uint32_t)(sf_tell(s->file) - m->offset);
+    m->size_offset = sf_tell(s->file) - sizeof(uint32_t);
 
     return m;
 }
@@ -723,7 +876,7 @@ snapshot_module_t *snapshot_module_open(snapshot_t *s, const char *name, uint8_t
 
     current_module = (char *)name;
 
-    if (fseek(s->file, s->first_module_offset, SEEK_SET) < 0) {
+    if (sf_seek(s->file, s->first_module_offset, SEEK_SET) < 0) {
         snapshot_error = SNAPSHOT_FIRST_MODULE_NOT_FOUND_ERROR;
         DBG(("snapshot_module_open error: name: '%s' NOT found", name));
         return NULL;
@@ -762,13 +915,13 @@ snapshot_module_t *snapshot_module_open(snapshot_t *s, const char *name, uint8_t
         }
 
         m->offset += m->size;
-        if (fseek(s->file, m->offset, SEEK_SET) < 0) {
+        if (sf_seek(s->file, m->offset, SEEK_SET) < 0) {
             snapshot_error = SNAPSHOT_MODULE_NOT_FOUND_ERROR;
             goto fail;
         }
     }
 
-    m->size_offset = ftell(s->file) - sizeof(uint32_t);
+    m->size_offset = sf_tell(s->file) - sizeof(uint32_t);
 #if 0
     /* HACK: if any of the errors *this* function can produce is still pending
              in snapshot_error, clear it out - else we might fail for no reason
@@ -784,7 +937,7 @@ snapshot_module_t *snapshot_module_open(snapshot_t *s, const char *name, uint8_t
     return m;
 
 fail:
-    fseek(s->file, s->first_module_offset, SEEK_SET);
+    sf_seek(s->file, s->first_module_offset, SEEK_SET);
     lib_free(m);
     DBG(("snapshot_module_open error: name: '%s' NOT found", name));
     return NULL;
@@ -795,7 +948,7 @@ int snapshot_module_close(snapshot_module_t *m)
     DBG(("snapshot_module_close name: '%s'", current_module));
     /* Backpatch module size if writing.  */
     if (m->write_mode
-        && (fseek(m->file, m->size_offset, SEEK_SET) < 0
+        && (sf_seek(m->file, m->size_offset, SEEK_SET) < 0
             || snapshot_write_dword(m->file, m->size) < 0)) {
         snapshot_error = SNAPSHOT_MODULE_CLOSE_ERROR;
         DBG(("snapshot_module_close error"));
@@ -803,7 +956,7 @@ int snapshot_module_close(snapshot_module_t *m)
     }
 
     /* Skip module.  */
-    if (fseek(m->file, m->offset + m->size, SEEK_SET) < 0) {
+    if (sf_seek(m->file, m->offset + m->size, SEEK_SET) < 0) {
         snapshot_error = SNAPSHOT_MODULE_SKIP_ERROR;
         DBG(("snapshot_module_close error"));
         return -1;
@@ -822,12 +975,12 @@ uint32_t snapshot_module_get_remaining(snapshot_module_t *m)
     long file_end;
 
     /* check remaining bytes in file */
-    pos = ftell(m->file);
-    if (pos < 0 || fseek(m->file, 0, SEEK_END) < 0) {
+    pos = sf_tell(m->file);
+    if (pos < 0 || sf_seek(m->file, 0, SEEK_END) < 0) {
         return 0;
     }
-    file_end = ftell(m->file);
-    if (fseek(m->file, pos, SEEK_SET) < 0) {
+    file_end = sf_tell(m->file);
+    if (sf_seek(m->file, pos, SEEK_SET) < 0) {
         return 0;
     }
 
@@ -845,19 +998,27 @@ uint32_t snapshot_module_get_remaining(snapshot_module_t *m)
 
 snapshot_t *snapshot_create(const char *filename, uint8_t major_version, uint8_t minor_version, const char *snapshot_machine_name)
 {
-    FILE *f;
+    snapfile_t *f;
     snapshot_t *s;
     unsigned char viceversion[4] = { VERSION_RC_NUMBER };
+    int to_mem = mem_write_pending;
 
     current_filename = (char *)filename;
+    mem_write_pending = 0;
 
-    f = fopen(filename, MODE_WRITE);
-    if (f == NULL) {
-        snapshot_error = SNAPSHOT_CANNOT_CREATE_SNAPSHOT_ERROR;
-        return NULL;
+    if (to_mem) {
+        f = sf_new(NULL);
+        f->own_mem = 1;
+    } else {
+        FILE *fp = fopen(filename, MODE_WRITE);
+        if (fp == NULL) {
+            snapshot_error = SNAPSHOT_CANNOT_CREATE_SNAPSHOT_ERROR;
+            return NULL;
+        }
+        /* one large buffer: the module writers go a few bytes at a time */
+        setvbuf(fp, NULL, _IOFBF, 1 << 20);
+        f = sf_new(fp);
     }
-    /* one large buffer: the module writers go a few bytes at a time */
-    setvbuf(f, NULL, _IOFBF, 1 << 20);
 
     /* Magic string.  */
     if (snapshot_write_padded_string(f, snapshot_magic_string, (uint8_t)0, SNAPSHOT_MAGIC_LEN) < 0) {
@@ -899,14 +1060,19 @@ snapshot_t *snapshot_create(const char *filename, uint8_t major_version, uint8_t
 
     s = lib_malloc(sizeof(snapshot_t));
     s->file = f;
-    s->first_module_offset = ftell(f);
+    s->first_module_offset = sf_tell(f);
     s->write_mode = 1;
 
     return s;
 
 fail:
-    fclose(f);
-    archdep_remove(filename);
+    if (to_mem) {
+        lib_free(f->mem);
+        lib_free(f);
+    } else {
+        sf_close(f, 1);
+        archdep_remove(filename);
+    }
     return NULL;
 }
 
@@ -916,12 +1082,14 @@ int snapshot_probe(const char *filename)
     uint8_t minor_version_return;
     uint8_t major_version_return;
     int res = 0;
-    FILE *f;
+    FILE *fp;
+    snapfile_t *f;
 
-    f = zfile_fopen(filename, MODE_READ);
-    if (f == NULL) {
+    fp = zfile_fopen(filename, MODE_READ);
+    if (fp == NULL) {
         return 0;
     }
+    f = sf_new(fp);
 
     /* Magic string.  */
     if (snapshot_read_byte_array(f, (uint8_t *)magic, SNAPSHOT_MAGIC_LEN) < 0
@@ -942,7 +1110,8 @@ int snapshot_probe(const char *filename)
 
     res = 1;
 fail:
-    fclose(f);
+    fclose(fp);
+    lib_free(f);
     return res;
 }
 
@@ -952,7 +1121,7 @@ static uint32_t snapshot_vicerevision;
 
 snapshot_t *snapshot_open(const char *filename, uint8_t *major_version_return, uint8_t *minor_version_return, const char *snapshot_machine_name)
 {
-    FILE *f;
+    snapfile_t *f;
     char magic[SNAPSHOT_MAGIC_LEN];
     snapshot_t *s = NULL;
     int machine_name_len;
@@ -962,12 +1131,21 @@ snapshot_t *snapshot_open(const char *filename, uint8_t *major_version_return, u
     current_filename = (char *)filename;
     current_module = NULL;
 
-    f = zfile_fopen(filename, MODE_READ);
-    if (f == NULL) {
-        snapshot_error = SNAPSHOT_CANNOT_OPEN_FOR_READ_ERROR;
-        return NULL;
+    if (mem_read_data != NULL) {
+        f = sf_new(NULL);
+        f->mem = (uint8_t *)mem_read_data;      /* read only; not ours to free */
+        f->len = (long)mem_read_len;
+        mem_read_data = NULL;
+        mem_read_len = 0;
+    } else {
+        FILE *fp = zfile_fopen(filename, MODE_READ);
+        if (fp == NULL) {
+            snapshot_error = SNAPSHOT_CANNOT_OPEN_FOR_READ_ERROR;
+            return NULL;
+        }
+        setvbuf(fp, NULL, _IOFBF, 1 << 20);
+        f = sf_new(fp);
     }
-    setvbuf(f, NULL, _IOFBF, 1 << 20);
 
     /* Magic string.  */
     if (snapshot_read_byte_array(f, (uint8_t *)magic, SNAPSHOT_MAGIC_LEN) < 0
@@ -1001,12 +1179,12 @@ snapshot_t *snapshot_open(const char *filename, uint8_t *major_version_return, u
     /* VICE version and revision */
     memset(snapshot_viceversion, 0, 4);
     snapshot_vicerevision = 0;
-    offs = ftell(f);
+    offs = sf_tell(f);
 
     if (snapshot_read_byte_array(f, (uint8_t *)magic, SNAPSHOT_VERSION_MAGIC_LEN) < 0
         || memcmp(magic, snapshot_version_magic_string, SNAPSHOT_VERSION_MAGIC_LEN) != 0) {
         /* old snapshots do not contain VICE version */
-        fseek(f, offs, SEEK_SET);
+        sf_seek(f, (long)offs, SEEK_SET);
         log_warning(LOG_DEFAULT, "attempting to load pre 2.4.30 snapshot");
     } else {
         /* actually read the version */
@@ -1022,14 +1200,14 @@ snapshot_t *snapshot_open(const char *filename, uint8_t *major_version_return, u
 
     s = lib_malloc(sizeof(snapshot_t));
     s->file = f;
-    s->first_module_offset = ftell(f);
+    s->first_module_offset = sf_tell(f);
     s->write_mode = 0;
 
     vsync_suspend_speed_eval();
     return s;
 
 fail:
-    fclose(f);
+    sf_close(f, 0);
     return NULL;
 }
 
@@ -1037,20 +1215,12 @@ int snapshot_close(snapshot_t *s)
 {
     int retval;
 
-    if (!s->write_mode) {
-        if (zfile_fclose(s->file) == EOF) {
-            snapshot_error = SNAPSHOT_READ_CLOSE_EOF_ERROR;
-            retval = -1;
-        } else {
-            retval = 0;
-        }
+    if (sf_close(s->file, s->write_mode) == EOF) {
+        snapshot_error = s->write_mode ? SNAPSHOT_WRITE_CLOSE_EOF_ERROR
+                                       : SNAPSHOT_READ_CLOSE_EOF_ERROR;
+        retval = -1;
     } else {
-        if (fclose(s->file) == EOF) {
-            snapshot_error = SNAPSHOT_WRITE_CLOSE_EOF_ERROR;
-            retval = -1;
-        } else {
-            retval = 0;
-        }
+        retval = 0;
     }
 
     lib_free(s);
