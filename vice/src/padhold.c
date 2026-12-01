@@ -133,7 +133,9 @@ static void pad_read(int *lt, int *rt)
         return;
     }
     now = tick_now();
-    if (now < pad_next) {
+    /* tick_t is 32-bit microseconds and wraps every 71.6 minutes: compare the
+       difference, not the values */
+    if ((int32_t)(now - pad_next) < 0) {
         return;
     }
     if (pad_index < 0) {
