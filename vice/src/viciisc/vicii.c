@@ -62,6 +62,7 @@
 #include "vsync.h"
 #include "video.h"
 #include "viewport.h"
+#include "tmntbox.h"
 
 
 void vicii_set_phi1_addr_options(uint16_t mask, uint16_t offset)
@@ -433,6 +434,9 @@ void vicii_raster_draw_handler(void)
                            <= ((unsigned int)vicii.last_displayed_line - vicii.screen_height);
     }
 #endif
+    /* tmnt-overlay fork: draw the TMNT collision boxes into the finished line */
+    tmntbox_line(vicii.raster_line, vicii.dbuf, VICII_DRAW_BUFFER_SIZE, vicii.regs[0x11], vicii.regs[0x16]);
+
     raster_line_emulate(&vicii.raster);
 
     vsync_do_end_of_line();

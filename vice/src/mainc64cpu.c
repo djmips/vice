@@ -51,6 +51,7 @@
 #include "mem.h"
 #include "monitor.h"
 #include "coverage.h"
+#include "tmntbox.h"
 #include "mos6510.h"
 #include "reu.h"
 #include "resources.h"

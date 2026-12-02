@@ -303,6 +303,7 @@
 #define CHECK_PROFILE_INTERRUPT(dest_addr, handler)                        \
     do {                                                                   \
             profile_int(dest_addr, handler, reg_sp + 1, CLK - profiling_clock_start); \
+            if (tmntprof_on) { tmntprof_int((uint8_t)reg_sp); }                \
     } while (0)
 
 #define CHECK_PROFILE_JSR(dest_addr)     \
@@ -318,6 +319,7 @@
 #define CHECK_PROFILE_RTI()          \
     do {                             \
             profile_rtx(reg_sp + 1); \
+            if (tmntprof_on) { tmntprof_rti((uint8_t)reg_sp); } \
     } while (0)
 
 #else
@@ -1932,6 +1934,9 @@ static const uint8_t fetch_tab[] = {
 
 #if !defined(DRIVE_CPU)
         profiling_clock_start = CLK;
+        if (tmntprof_on) {      /* tmnt-overlay fork: the last instruction's stolen cycles */
+            tmntprof_stolen += stolen_cycles;
+        }
         stolen_cycles = 0;
         if (maincpu_profiling) {
             profile_sample_start(reg_pc);
@@ -1962,6 +1967,14 @@ static const uint8_t fetch_tab[] = {
 
         /* coverage fork: every executed address (VICE_COVER=<file>) */
         coverage_store(ORIGIN_MEMSPACE, (uint16_t)reg_pc, (uint8_t)p0, (uint8_t)p1, (uint8_t)(p2 >> 8));
+        /* tmnt-overlay fork: the TMNT collision boxes (VICE_TMNTBOX=1) */
+        if (tmntbox_on) {
+            tmntbox_exec((uint16_t)reg_pc, (uint8_t)reg_y);
+        }
+        /* tmnt-overlay fork: the TMNT tick profiler (VICE_TMNTPROF=<file>) */
+        if (tmntprof_on) {
+            tmntprof_exec((uint16_t)reg_pc, (uint8_t)reg_sp, CLK);
+        }
 
 #ifdef FEATURE_CPUMEMHISTORY
         /* If reg_pc >= bank_limit  then JSR (0x20) hasn't load p2 yet.

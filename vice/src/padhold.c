@@ -40,6 +40,7 @@
 #include "maincpu.h"
 #include "snapshot.h"
 #include "padhold.h"
+#include "tmntbox.h"
 #include "vsync.h"
 
 #define PH_SNAP_FRAMES  10      /* frames between snapshots */
@@ -117,6 +118,9 @@ static void pad_init(void)
     if (xgetstate == NULL) {
         log_message(ph_log, "no XInput: RT warp and LT+RT rewind are off");
     }
+    /* the first look is due now: a deadline of 0 would be in the future for
+       up to 35.8 minutes under the signed comparison in pad_read */
+    pad_next = tick_now();
 }
 
 /* lt, rt: 1 while held */
@@ -164,6 +168,18 @@ static void pad_read(int *lt, int *rt)
     }
     last_lt = *lt = st.Gamepad.bLeftTrigger >= PH_TRIGGER;
     last_rt = *rt = st.Gamepad.bRightTrigger >= PH_TRIGGER;
+
+    /* tmnt-overlay: Back turns the collision boxes on and off */
+    {
+        static int last_back;
+        int back = (st.Gamepad.wButtons & 0x0020) != 0;     /* XINPUT_GAMEPAD_BACK */
+
+        if (back && !last_back) {
+            tmntbox_toggle();
+            log_message(ph_log, "TMNT boxes %s", tmntbox_on ? "on" : "off");
+        }
+        last_back = back;
+    }
 }
 static int pad_present(void)
 {
