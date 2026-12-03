@@ -379,6 +379,7 @@ inline static uint8_t mem_read_check_ba_dummy(unsigned int addr)
 #ifndef STORE
 #define STORE(addr, value) \
     if (reu_dma_triggered == 0) { \
+        coverage_write((uint16_t)(addr), c64mem_io_mapped()); /* coverage fork: RAM writes */ \
         (*_mem_write_tab_ptr[(addr) >> 8])((uint16_t)(addr), (uint8_t)(value)); \
         if (addr == 0xff00) { \
             reu_dma(-1); \
@@ -421,7 +422,8 @@ inline static uint8_t mem_read_check_ba_dummy(unsigned int addr)
 
 #ifndef STORE_ZERO
 #define STORE_ZERO(addr, value) \
-    (*_mem_write_tab_ptr[0])((uint16_t)(addr), (uint8_t)(value))
+    (coverage_write((uint16_t)(addr), 0), /* coverage fork: RAM writes */ \
+     (*_mem_write_tab_ptr[0])((uint16_t)(addr), (uint8_t)(value)))
 #endif
 
 #ifndef STORE_ZERO_DUMMY

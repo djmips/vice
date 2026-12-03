@@ -1967,6 +1967,7 @@ static const uint8_t fetch_tab[] = {
 
         /* coverage fork: every executed address (VICE_COVER=<file>) */
         coverage_store(ORIGIN_MEMSPACE, (uint16_t)reg_pc, (uint8_t)p0, (uint8_t)p1, (uint8_t)(p2 >> 8));
+        coverage_cpu(ORIGIN_MEMSPACE, (uint16_t)reg_pc, (uint8_t)reg_x, (uint8_t)reg_y, (uint8_t)reg_sp);
         /* tmnt-overlay fork: the TMNT collision boxes (VICE_TMNTBOX=1) */
         if (tmntbox_on) {
             tmntbox_exec((uint16_t)reg_pc, (uint8_t)reg_y);

@@ -43,6 +43,7 @@
 #include "c64meminit.h"
 #include "c64memlimit.h"
 #include "c64memrom.h"
+#include "coverage.h"
 #include "c64model.h"
 #include "c64pla.h"
 #include "c64ui.h"
@@ -122,6 +123,12 @@ static int vbank;
 
 /* Current memory configuration.  */
 static int mem_config;
+
+/* coverage fork: whether $D000-$DFFF is I/O now (CHAREN set and LORAM or HIRAM set) */
+int c64mem_io_mapped(void)
+{
+    return (mem_config & 4) && (mem_config & 3);
+}
 
 /* Tape sense status: 1 = some button pressed, 0 = no buttons pressed.  */
 static int tape_sense = 0;
