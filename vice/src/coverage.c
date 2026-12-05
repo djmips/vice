@@ -17,6 +17,13 @@
  * and stack pushes are not recorded. So the lines give, per level, the RAM the
  * game writes: code and data it loads, buffers, variables.
  *
+ * Reads (the C64 only), the same way: each RAM address the CPU reads as data
+ * (LDA, CMP, indirect pointers, ...; instruction operands fetched through the
+ * same path count too) once per context, as a line
+ *     r ADDR CTX
+ * Reads of I/O registers and the zero page are not recorded. The VIC-II's own
+ * fetches (screen, characters, sprites) are not CPU reads and do not show.
+ *
  * File loads (TMNT): each call of the resident loader's entry ($0303) writes
  *     L SEQ NAME DEST LEVEL ROOM IMAGE
  * NAME is the file's two letters (X, Y), DEST its destination ($04/$05), LEVEL
@@ -79,6 +86,7 @@ static char *buf;                   /* new lines not written yet */
 static size_t buf_len, buf_size;
 static uint32_t count, overflow;
 static uint16_t *written;           /* per C64 address: the contexts it was written in, a bit each */
+static uint16_t *readin;            /* per C64 address: the contexts it was read in, a bit each */
 
 extern uint8_t mem_ram[];
 
@@ -195,10 +203,11 @@ static int cov_start(void)
     }
     seen = calloc(COV_SPACES, sizeof *seen);
     written = calloc(0x10000, sizeof *written);
+    readin = calloc(0x10000, sizeof *readin);
     buf_size = 1 << 16;
     buf = malloc(buf_size);
     out = fopen(path, "ab");
-    if (seen == NULL || written == NULL || buf == NULL || out == NULL) {
+    if (seen == NULL || written == NULL || readin == NULL || buf == NULL || out == NULL) {
         fprintf(stderr, "coverage: cannot start (%s)\n", path);
         return 0;
     }
@@ -268,6 +277,26 @@ void coverage_write(uint16_t addr, int io_mapped)
     }
     written[addr] |= bit;
     cov_printf("w %04x %x\n", (unsigned)addr, (unsigned)(lvl <= 8 ? lvl : 15));
+}
+
+void coverage_read(uint16_t addr, int io_mapped)
+{
+    uint8_t lvl;
+    uint16_t bit;
+
+    if (state != 1 || addr < 0x0100) {
+        return;
+    }
+    if (io_mapped && addr >= 0xd000 && addr < 0xe000) {
+        return;                                     /* an I/O register, not RAM */
+    }
+    lvl = mem_ram[0x16a5];
+    bit = (uint16_t)(1u << (lvl <= 8 ? lvl : 15));
+    if (readin[addr] & bit) {
+        return;
+    }
+    readin[addr] |= bit;
+    cov_printf("r %04x %x\n", (unsigned)addr, (unsigned)(lvl <= 8 ? lvl : 15));
 }
 
 void coverage_cpu(int origin, uint16_t pc, uint8_t x, uint8_t y, uint8_t sp)

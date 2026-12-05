@@ -398,7 +398,8 @@ inline static uint8_t mem_read_check_ba_dummy(unsigned int addr)
 
 #ifndef LOAD
 #define LOAD(addr) \
-    mem_read_check_ba(addr)
+    (coverage_read((uint16_t)(addr), c64mem_io_mapped()), /* coverage fork: RAM reads */ \
+     mem_read_check_ba(addr))
 #endif
 
 #ifndef LOAD_DUMMY
