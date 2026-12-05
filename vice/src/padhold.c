@@ -46,7 +46,8 @@
 #define PH_SNAP_FRAMES  10      /* frames between snapshots */
 #define PH_STEP_FRAMES  2       /* frames between restores while rewinding */
 #define PH_KEY_EVERY    30      /* one whole snapshot, then 29 deltas */
-#define PH_RING         3600    /* snapshots kept: 3600 * 10 frames = 10 min (NTSC), 12 min (PAL) */
+#define PH_RING         3600    /* snapshots kept: 3600 * 10 frames = 10 min (NTSC), 12 min (PAL);
+                                   VICE_PADRING=<n> sets another size, for testing (at least PH_KEY_EVERY + 1) */
 #define PH_POLL_US      8000    /* read the pad at most every 8 ms */
 #define PH_RETRY_US     2000000 /* look for a pad every 2 s while none is found */
 #define PH_TRIGGER      64      /* trigger travel (0-255) that counts as held */
@@ -64,7 +65,8 @@ typedef struct {
     unsigned long key_serial;   /* serial of the key it is XORed with */
 } ph_entry_t;
 
-static ph_entry_t ring[PH_RING];
+static ph_entry_t *ring;        /* ph_ring entries */
+static int ph_ring = PH_RING;
 static int ring_head;           /* next slot to write */
 static int ring_count;          /* filled slots, newest just before ring_head */
 static size_t ring_bytes;       /* compressed bytes held */
@@ -213,7 +215,7 @@ static void pad_read(int *lt, int *rt)
 
 static int ring_tail(void)
 {
-    return (ring_head + PH_RING - ring_count) % PH_RING;
+    return (ring_head + ph_ring - ring_count) % ph_ring;
 }
 
 static void ring_drop(int slot)
@@ -289,7 +291,7 @@ static void save_trap(uint16_t addr, void *data)
     packed = lib_realloc(packed, packed_len);
 
     /* make room: drop the oldest, and any deltas left without their key */
-    if (ring_count == PH_RING) {
+    if (ring_count == ph_ring) {
         ring_drop(ring_tail());
         ring_count--;
         while (ring_count > 0 && !ring[ring_tail()].is_key) {
@@ -307,7 +309,7 @@ static void save_trap(uint16_t addr, void *data)
     e->serial = ++serial;
     e->key_serial = key_raw_serial;
     ring_bytes += packed_len;
-    ring_head = (ring_head + 1) % PH_RING;
+    ring_head = (ring_head + 1) % ph_ring;
     ring_count++;
 
     if (test_on) {
@@ -346,7 +348,7 @@ static void load_trap(uint16_t addr, void *data)
     if (ring_count == 0) {
         return;
     }
-    slot = (ring_head + PH_RING - 1) % PH_RING;     /* the newest one */
+    slot = (ring_head + ph_ring - 1) % ph_ring;     /* the newest one */
     e = &ring[slot];
     raw = unpack(e);
     if (raw == NULL) {
@@ -358,7 +360,7 @@ static void load_trap(uint16_t addr, void *data)
         if (key_raw == NULL || key_raw_serial != e->key_serial) {
             k = -1;
             for (i = 1; i < ring_count; i++) {
-                int s = (slot + PH_RING - i) % PH_RING;
+                int s = (slot + ph_ring - i) % ph_ring;
                 if (ring[s].serial == e->key_serial) {
                     k = s;
                     break;
@@ -414,8 +416,15 @@ static int ph_start(void)
 {
     const char *t = getenv("VICE_PADTEST");
 
+    const char *r = getenv("VICE_PADRING");
+
     ph_state = 1;
     ph_log = log_open("PadHold");
+    if (r != NULL && atoi(r) > PH_KEY_EVERY) {
+        ph_ring = atoi(r);
+        log_message(ph_log, "rewind: ring of %d snapshots (VICE_PADRING)", ph_ring);
+    }
+    ring = lib_calloc((size_t)ph_ring, sizeof *ring);
     if (t != NULL && t[0] != 0) {
         test_on = 1;
         if (sscanf(t, "w%lu-%lu,r%lu-%lu", &test_w0, &test_w1, &test_r0, &test_r1) != 4) {
